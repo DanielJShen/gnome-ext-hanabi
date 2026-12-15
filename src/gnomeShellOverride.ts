@@ -61,6 +61,11 @@ export class GnomeShellOverride {
     // Live wallpaper actors we've injected.
     private wallpaperActors = new Set<LiveWallpaper>();
 
+    // Monitors whose live wallpaper should be hidden (per-monitor pause).
+    // Remembered so wallpapers injected later (background reload, renderer
+    // restart) start in the right state instead of always fading in.
+    private hiddenMonitors = new Set<number>();
+
     // Settings and its tracked signal connections.
     private settings: Gio.Settings;
     private settingsChangedIds: number[] = [];
@@ -171,6 +176,18 @@ export class GnomeShellOverride {
         });
     }
 
+    /**
+     * Show or hide the live wallpaper per monitor (per-monitor pause):
+     * monitors in hiddenMonitors are faded out, the rest faded in. Passing an
+     * empty set restores every wallpaper. The set is remembered, so wallpapers
+     * injected afterwards start in the state current for their monitor.
+     */
+    setWallpaperVisibility(hiddenMonitors: Set<number>): void {
+        this.hiddenMonitors = new Set(hiddenMonitors);
+        for (const actor of this.wallpaperActors)
+            actor.setWallpaperVisible(!this.hiddenMonitors.has(actor.monitorIndex));
+    }
+
     enable(): void {
         logger.debug('Installing overrides');
 
@@ -201,6 +218,13 @@ export class GnomeShellOverride {
                         thisRef.getAllWindowActors
                     );
                     thisRef.wallpaperActors.add(this.wallpaperActor);
+
+                    // Start in the current per-monitor visibility state: a
+                    // wallpaper injected while its monitor is covered must not
+                    // fade in.
+                    this.wallpaperActor.setWallpaperVisible(
+                        !thisRef.hiddenMonitors.has(backgroundActor.monitor)
+                    );
 
                     this.wallpaperActor.connect('destroy', (actor: LiveWallpaper) => {
                         thisRef.wallpaperActors.delete(actor);
@@ -375,5 +399,8 @@ export class GnomeShellOverride {
 
         this.injectionManager.clear();
         this.reloadBackgrounds();
+        // Forget per-monitor visibility; the pause module recomputes it on the
+        // next enable().
+        this.hiddenMonitors.clear();
     }
 }

@@ -66,6 +66,10 @@ export default class HanabiExtension extends Extension {
         return this.playbackState!;
     }
 
+    getShellOverride(): GnomeShellOverride {
+        return this.shellOverride!;
+    }
+
     enable(): void {
         logger.debug('Enabling');
 

@@ -27,6 +27,7 @@ import {Logger} from './logger.js';
 import {DBusWrapper, MprisWrapper, UPowerWrapper} from './dbus.js';
 import {APPLICATION_ID} from './constants.js';
 import type {PlaybackState} from './playbackState.js';
+import type {GnomeShellOverride} from './gnomeShellOverride.js';
 import type HanabiExtension from './extension.js';
 
 const logger = new Logger('autoPause');
@@ -40,7 +41,7 @@ export class AutoPause {
 
         const settings = extension.getSettings();
         this.modules = [
-            new PauseOnMaximizeOrFullscreenModule(settings),
+            new PauseOnMaximizeOrFullscreenModule(settings, extension.getShellOverride()),
             new PauseOnFocusModule(settings),
             new PauseOnBatteryModule(settings),
             new PauseOnMprisPlayingModule(settings),
@@ -110,6 +111,7 @@ const PauseOnMaximizeOrFullscreenMode = Object.freeze({
     never: 0,
     anyMonitor: 1,
     allMonitors: 2,
+    perMonitor: 3,
 });
 
 interface WindowEntry {
@@ -127,6 +129,7 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
         };
 
         private conditions: { pauseOnMaximizeOrFullscreen: number };
+        private shellOverride: GnomeShellOverride;
         private workspaceManager: Meta.WorkspaceManager | null;
         private activeWorkspace: Meta.Workspace | null;
         private activeWorkspaceChangedId: number | null;
@@ -137,9 +140,11 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
         private overviewHiddenId: number | null;
         private sessionModeUpdatedId: number | null;
         private showingDesktopChangedId: number | null;
+        private monitorsChangedId: number | null;
 
-        constructor(settings: Gio.Settings) {
+        constructor(settings: Gio.Settings, shellOverride: GnomeShellOverride) {
             super(settings, 'maximizeOrFullscreen');
+            this.shellOverride = shellOverride;
             this.states = {
                 maximizedOrFullscreenOnAnyMonitor: false,
                 maximizedOrFullscreenOnAllMonitors: false,
@@ -170,6 +175,7 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
             this.overviewHiddenId = null;
             this.sessionModeUpdatedId = null;
             this.showingDesktopChangedId = null;
+            this.monitorsChangedId = null;
         }
 
         override enable(): void {
@@ -184,6 +190,15 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
             this.sessionModeUpdatedId = Main.sessionMode.connect('updated', () => {
                 this.update();
             });
+
+            // Monitor layout changes can shift monitor indices; recompute so
+            // the per-monitor visibility stays correct across hotplug.
+            this.monitorsChangedId = Main.layoutManager.connect(
+                'monitors-changed',
+                () => {
+                    this.update();
+                }
+            );
 
             this.workspaceManager = global.workspace_manager;
             this.activeWorkspace = this.workspaceManager.get_active_workspace();
@@ -323,6 +338,26 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
             this.states.onLockScreen =
                 Main.sessionMode.currentMode === 'unlock-dialog';
 
+            // Per-monitor mode: hide the wallpaper on monitors covered by a
+            // maximized or fullscreen window and keep it on the rest. The
+            // overview and the lock screen show their own backgrounds, so
+            // nothing is hidden there (mirrors the guard in shouldAutoPause()).
+            // For every other mode the set is empty, which restores wallpapers
+            // hidden by an earlier per-monitor session.
+            const hiddenMonitors = new Set<number>();
+            if (
+                this.conditions.pauseOnMaximizeOrFullscreen ===
+                    PauseOnMaximizeOrFullscreenMode.perMonitor &&
+                !this.states.inOverview &&
+                !this.states.onLockScreen
+            ) {
+                for (const monitor of monitors) {
+                    if (monitorsWithMaximized[monitor.index])
+                        hiddenMonitors.add(monitor.index);
+                }
+            }
+            this.shellOverride.setWallpaperVisibility(hiddenMonitors);
+
             super.update();
         }
 
@@ -347,6 +382,15 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
                 this.states.maximizedOrFullscreenOnAllMonitors
             )
                 res = true;
+            // Per-monitor mode hides the wallpaper on covered monitors (see
+            // update()); it pauses playback only once every monitor is
+            // covered, since nothing is left on screen to draw.
+            if (
+                this.conditions.pauseOnMaximizeOrFullscreen ===
+                PauseOnMaximizeOrFullscreenMode.perMonitor &&
+                this.states.maximizedOrFullscreenOnAllMonitors
+            )
+                res = true;
             this.logger.debug('shouldAutoPause:', res);
             return res;
         }
@@ -367,6 +411,9 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
                 Main.overview.disconnect(this.overviewHiddenId);
             if (this.sessionModeUpdatedId !== null)
                 Main.sessionMode.disconnect(this.sessionModeUpdatedId);
+            if (this.monitorsChangedId !== null)
+                Main.layoutManager.disconnect(this.monitorsChangedId);
+            this.monitorsChangedId = null;
 
             this.workspaceManager = null;
             this.activeWorkspace = null;

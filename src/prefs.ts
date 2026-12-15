@@ -277,9 +277,10 @@ function prefsRowPauseOnMaximizeOrFullscreen(
     <b>Never</b>: Disable this feature.
     <b>Any Monitor</b>: Pause playback when there is maximized or fullscreen window on any monitor.
     <b>All Monitors</b>: Pause playback when there are maximized or fullscreen windows on all monitors.
+    <b>Per Monitor</b>: Hide the wallpaper on monitors covered by a maximized or fullscreen window; pause playback only when all monitors are covered.
     `);
 
-    const items = Gtk.StringList.new([_('Never'), _('Any Monitor'), _('All Monitors')]);
+    const items = Gtk.StringList.new([_('Never'), _('Any Monitor'), _('All Monitors'), _('Per Monitor')]);
 
     const row = new Adw.ComboRow({
         title,
