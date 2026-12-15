@@ -109,12 +109,22 @@ export class GnomeShellOverride {
         if (!originals.has(methodName))
             originals.set(methodName, original as Function);
 
+        // InjectionManager.overrideMethod() takes a FACTORY, not a function
+        // to install directly: it is invoked exactly once at install time as
+        // createOverrideFunc(originalMethod) and installs the RETURN VALUE
+        // (see gnome-shell js/extensions/extension.js, identical for GNOME
+        // 45-50). Passing the pre-built wrapper itself would make the
+        // installer call it immediately with `this === undefined`, running
+        // the original shell method against an undefined receiver while
+        // enable() is still in progress — which aborts enable() before the
+        // renderer is launched. Hand it a factory that returns the wrapper.
+        //
         // The generic InjectionManager typing is erased by this helper, so
         // cast; each call site's factory keeps its own argument types.
         (this.injectionManager.overrideMethod as (p: object, m: string, f: unknown) => void)(
             proto,
             methodName,
-            wrapper
+            () => wrapper
         );
     }
 
