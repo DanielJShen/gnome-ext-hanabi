@@ -119,6 +119,13 @@
             <description>Enable graphics offload for improved performance (requires GTK 4.14+)</description>
         </key>
 
+        <key name="renderer-gpu" type="i">
+            <range min="0" max="2" />
+            <default>0</default>
+            <summary>Renderer GPU</summary>
+            <description>GPU used by the video renderer process (0 = auto, 1 = NVIDIA, 2 = AMD)</description>
+        </key>
+
         <key name="content-fit" type="i">
             <range min="0" max="3" />
             <default>1</default>

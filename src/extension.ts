@@ -90,6 +90,17 @@ export default class HanabiExtension extends Extension {
         );
         this.signalConnections.push([this.settings, showPanelMenuChangedId]);
 
+        // The renderer GPU is baked into the subprocess environment at spawn
+        // time, so restart the renderer whenever the setting changes.
+        const rendererGpuChangedId = this.settings.connect(
+            'changed::renderer-gpu',
+            () => {
+                logger.debug('Renderer GPU setting changed; restarting renderer');
+                this.killCurrentProcess();
+            }
+        );
+        this.signalConnections.push([this.settings, rendererGpuChangedId]);
+
         this.shellOverride = new GnomeShellOverride(this.settings);
         this.windowManager = new WindowManager();
         this.autoPause = new AutoPause(this);
@@ -223,6 +234,23 @@ export default class HanabiExtension extends Extension {
 
         this.currentProcess = new WaylandSubprocess();
         this.currentProcess.setCwd(GLib.get_home_dir());
+
+        // Apply the GPU selection to the renderer process. Must happen before
+        // spawn(), because the launcher is consumed by Meta.WaylandClient.
+        const rendererGpu = this.settings.get_int('renderer-gpu');
+        if (rendererGpu === 1) {
+            // Force the NVIDIA GPU: PRIME render offload for rendering and
+            // the nvidia VA driver for NVDEC hardware decoding.
+            this.currentProcess.setenv('__NV_PRIME_RENDER_OFFLOAD', '1');
+            this.currentProcess.setenv('__GLX_VENDOR_LIBRARY_NAME', 'nvidia');
+            this.currentProcess.setenv('LIBVA_DRIVER_NAME', 'nvidia');
+        } else if (rendererGpu === 2) {
+            // Force the AMD GPU: non-primary Mesa render node and radeonsi
+            // VA decoding.
+            this.currentProcess.setenv('DRI_PRIME', '1');
+            this.currentProcess.setenv('LIBVA_DRIVER_NAME', 'radeonsi');
+        }
+
         this.currentProcess.spawn(argv);
         this.windowManager!.setWaylandClient(this.currentProcess);
 
