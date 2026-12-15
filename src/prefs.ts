@@ -77,6 +77,7 @@ export default class HanabiExtensionPreferences extends ExtensionPreferences {
             _('Enable VA decoders which improve performance for Intel/AMD Wayland users'));
         prefsRowBoolean(win, experimentalGroup, _('NVIDIA Stateless Decoders'), 'enable-nvsl',
             _('Use new stateless NVIDIA decoders'));
+        prefsRowRendererGPU(win, experimentalGroup);
 
         const developerGroup = new Adw.PreferencesGroup({title: _('Developer')});
         page.add(developerGroup);
@@ -263,6 +264,35 @@ function prefsRowFitMode(window: PrefsWindow, prefsGroup: Adw.PreferencesGroup):
 
     row.connect('notify::selected', () => {
         settings.set_int('content-fit', row.selected);
+    });
+}
+
+function prefsRowRendererGPU(window: PrefsWindow, prefsGroup: Adw.PreferencesGroup): void {
+    const settings = window.settings;
+    const title = _('Renderer GPU');
+    const subtitle = _('GPU used by the video renderer process');
+    const tooltip = _(`
+    <b>Auto</b>: Use the GPU of the display session (default).
+    <b>NVIDIA</b>: Force the renderer onto the NVIDIA GPU (PRIME render offload for rendering, NVDEC for decoding).
+    <b>AMD</b>: Force the renderer onto the AMD GPU (DRI_PRIME render node, radeonsi decoding).
+
+    The renderer is restarted automatically when this setting changes.
+    `);
+
+    const items = Gtk.StringList.new([_('Auto'), _('NVIDIA'), _('AMD')]);
+
+    const row = new Adw.ComboRow({
+        title,
+        subtitle,
+        model: items,
+        selected: settings.get_int('renderer-gpu'),
+    });
+
+    row.set_tooltip_markup(tooltip);
+    prefsGroup.add(row);
+
+    row.connect('notify::selected', () => {
+        settings.set_int('renderer-gpu', row.selected);
     });
 }
 

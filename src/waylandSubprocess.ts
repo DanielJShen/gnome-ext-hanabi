@@ -74,6 +74,14 @@ export class WaylandSubprocess {
         this.launcher?.set_cwd(cwd);
     }
 
+    setenv(key: string, value: string): void {
+        // overwrite=true: the GPU selection must always take effect, even
+        // if the variable already exists in the session environment. (The
+        // girs typings require the third argument; GJS would otherwise
+        // default it to FALSE, i.e. set-only-if-unset.)
+        this.launcher?.setenv(key, value, true);
+    }
+
     readOutput(): void {
         if (!this.dataInputStream)
             return;
