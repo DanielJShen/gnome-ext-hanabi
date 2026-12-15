@@ -41,7 +41,9 @@ export const LiveWallpaper = GObject.registerClass(
         private backgroundActor: Meta.BackgroundActor;
         // Meta.BackgroundGroup normally, or an St.Widget (with style_class) on the lock screen.
         private metaBackgroundGroup: Clutter.Actor | null;
-        private monitorIndex: number;
+        // Monitor this wallpaper sits on; public so GnomeShellOverride can
+        // apply per-monitor visibility (see setWallpaperVisibility()).
+        monitorIndex: number;
 
         // Injected dependencies.
         private settings: Gio.Settings;
@@ -57,6 +59,10 @@ export const LiveWallpaper = GObject.registerClass(
         // The wallpaper clone and its source-destroy handler.
         private wallpaper: Clutter.Clone | null = null;
         private sourceDestroyId: number | null = null;
+
+        // Desired visibility for the per-monitor pause feature; false while a
+        // maximized or fullscreen window covers this monitor.
+        private wallpaperVisible = true;
 
         // Rendering effect and monitor geometry, set up in the constructor.
         private roundedCornersEffect!: RoundedCornersEffect;
@@ -198,7 +204,9 @@ export const LiveWallpaper = GObject.registerClass(
                         }
                     );
                     this.add_child(this.wallpaper);
-                    this.fade();
+                    // Respect a hide requested before the renderer appeared
+                    // (per-monitor pause), so a covered monitor stays hidden.
+                    this.fade(this.wallpaperVisible);
                     logger.debug('Wallpaper applied');
                     this.rendererPollTimeoutId = 0;
                     return false;
@@ -250,6 +258,21 @@ export const LiveWallpaper = GObject.registerClass(
             }
 
             return renderer ?? null;
+        }
+
+        /**
+         * Show or hide this monitor's wallpaper (per-monitor pause). Repeated
+         * calls with the unchanged value are ignored, so frequent state
+         * updates don't restart the fade. The desired state is remembered and
+         * applied again when the wallpaper clone is (re)created.
+         */
+        setWallpaperVisible(visible: boolean): void {
+            if (this.isDisposed)
+                return;
+            if (this.wallpaperVisible === visible)
+                return;
+            this.wallpaperVisible = visible;
+            this.fade(visible);
         }
 
         private fade(visible = true): void {
