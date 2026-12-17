@@ -7,7 +7,7 @@
   "shell-version": [
     "50"
   ],
-  "url": "https://github.com/jeffshee/gnome-ext-hanabi",
+  "url": "https://github.com/DanielJShen/gnome-ext-hanabi",
   "uuid": "@uuid@",
   "version": @version@
 }
