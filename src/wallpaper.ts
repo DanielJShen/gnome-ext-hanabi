@@ -265,6 +265,8 @@ export const LiveWallpaper = GObject.registerClass(
          * calls with the unchanged value are ignored, so frequent state
          * updates don't restart the fade. The desired state is remembered and
          * applied again when the wallpaper clone is (re)created.
+         *
+         * @param {boolean} visible
          */
         setWallpaperVisible(visible: boolean): void {
             if (this.isDisposed)
