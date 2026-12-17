@@ -24,18 +24,19 @@ workflow, which builds the zip and publishes a GitHub Release with it attached.
 
 1. Bump `version:` in [`meson.build`](../meson.build) (a plain integer,
    incremented by 1 — GNOME uses it to detect updates), commit, and merge.
-2. Tag the release commit and push:
+2. Tag the release commit with `v` followed by that version and push (the
+   first release is `v1`, matching the current `meson.build` version):
 
    ```bash
-   git tag -a v1.0.0 -m "Release 1.0.0"
-   git push origin v1.0.0
+   git tag -a v1 -m "Release 1"
+   git push origin v1
    ```
 
 To re-cut, delete the tag (and its Release) first:
 
 ```bash
-git tag -d v1.0.0                    # local
-git push origin :refs/tags/v1.0.0    # remote
+git tag -d v1                    # local
+git push origin :refs/tags/v1    # remote
 ```
 
 Install the published zip with:

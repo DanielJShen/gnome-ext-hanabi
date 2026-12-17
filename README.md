@@ -6,19 +6,9 @@
 
 # GNOME Shell Extension - Hanabi
 
-If you like my project, please consider buying me a coffee!! (⁎˃ ꇴ ˂⁎)ｯ
-
-[![Github-sponsors](https://img.shields.io/badge/sponsor-30363D?style=for-the-badge&logo=GitHub-Sponsors&logoColor=#EA4AAA)](https://github.com/sponsors/jeffshee)
-[![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/jeffshee)
-[![BuyMeACoffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/jeffshee)
-
-Also please don't forget to hit that star button! 🌟  
-Feel free to open an issue for problems or suggestions 🤗  
-Your support is truly appreciated!
-
-## Join our Discord!
-
-[![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/mP7yg4gX7g)
+A live video wallpaper extension for GNOME Shell. This repository is a fork
+of [jeffshee/gnome-ext-hanabi](https://github.com/jeffshee/gnome-ext-hanabi)
+with additional features and fixes.
 
 ## Demo 📽️
 
@@ -27,39 +17,20 @@ Please click on the image to view _(redirect to YouTube)_
 [![](https://i3.ytimg.com/vi/BWjXl4h9_BA/maxresdefault.jpg)](https://www.youtube.com/watch?v=BWjXl4h9_BA)
 [Wallpaper used in demo](https://www.youtube.com/watch?v=2pBj0RKN3Y8)
 
-## Hanabi has migrated to TypeScript!
+## Requirements
 
-> [!IMPORTANT]
-> The TypeScript rewrite has landed on the main branch~ ✨
-> Better type safety and maintainability, targeting **GNOME 50+, Wayland only**.
->
-> The `javascript` branch is in **maintenance mode** for GNOME 45–50 — bugs still
-> get fixed there, but no new fireworks. (・ω・)ノ
-
-## GNOME Shell Support
-
-| Version |  42–44   |    45–50     |  50+   |
-| :-----: | :------: | :----------: | :----: |
-| Status  |    ⚠️    |      ✅      |   ✅   |
-| Branch  | `legacy` | `javascript` | `main` |
+- GNOME Shell **50 or later**
+- **Wayland** session
 
 ## Installation
 
-1. Clone the branch for your GNOME Shell version
-
-- **GNOME 50 and later** (TypeScript, Wayland only) 🔥
+1. Clone the repository:
 
     ```bash
-    git clone https://github.com/jeffshee/gnome-ext-hanabi.git
+    git clone https://github.com/DanielJShen/gnome-ext-hanabi.git
     ```
 
-- **GNOME 45–50** (JavaScript, X11 and Wayland)
-
-    ```bash
-    git clone https://github.com/jeffshee/gnome-ext-hanabi.git -b javascript
-    ```
-
-2. Run the installation script
+2. Run the installation script:
 
     ```bash
     cd gnome-ext-hanabi
@@ -67,14 +38,17 @@ Please click on the image to view _(redirect to YouTube)_
     ```
 
     **Build dependencies**
-    - `main` branch: `meson`, `node`, and `npm`
-    - `javascript` branch: `meson`
+    - `meson`, `node`, and `npm`
 
 3. Restart GNOME Shell
 
 4. Enable the Hanabi extension
 
 5. Choose your video wallpaper in the extension preference window
+
+Alternatively, download the `.shell-extension.zip` asset from a
+[GitHub Release](https://github.com/DanielJShen/gnome-ext-hanabi/releases)
+and install it with `gnome-extensions install`.
 
 ### Distro-specific Guides
 
@@ -117,25 +91,54 @@ Check out the [scripting guide](docs/scripting.md) for detailed instructions and
 
 </details>
 
-## Get Involved 🚀
+## Changes in this fork
 
-Contributors are welcome! Let's make Hanabi extension better together~
+This fork tracks upstream `main` (the TypeScript rewrite, GNOME 50+, Wayland
+only) and adds the following on top.
 
-### Development
+### Features
+
+- **Renderer GPU selection** — a new _Renderer GPU_ setting (Auto / NVIDIA /
+  AMD) in the Experimental preferences group runs the video renderer
+  subprocess on a specific GPU. On hybrid-GPU machines this forces the dGPU
+  via PRIME render offload (NVIDIA, including NVDEC decoding) or the Mesa
+  render node (AMD). The renderer restarts immediately when the setting
+  changes.
+- **Per Monitor pause** — a new _Per Monitor_ mode for _Pause on Maximize or
+  Fullscreen_: monitors covered by a maximized or fullscreen window fade out
+  their wallpaper, while uncovered monitors keep playing. Playback pauses only
+  once every monitor is covered, and the overview and lock screen always show
+  the wallpaper.
+- **Random wallpaper start** — in Random mode, the wallpaper picked at startup
+  is random instead of resuming the last one.
+
+### Fixes
+
+- **Renderer never starting** — `InjectionManager.overrideMethod()` on GNOME
+  45+ expects a factory function; the overrides now pass one, so `enable()`
+  no longer aborts before the renderer is launched.
+- **Stack overflow on repeated toggling** — alongside other shell-modifying
+  extensions (e.g. DING), wrapper chains could grow on every enable/disable
+  cycle until the shell crashed. Installed wrappers are now tagged, the true
+  original is remembered per prototype, and stale wrappers are replaced
+  instead of wrapped again.
+- **Black wallpaper / gray overview** — re-entrant `get_window_actors()` calls
+  are served from the true original, and throws from a broken third-party
+  wrapper no longer propagate into shell callers.
+- **GtkMediaFile loop freeze and file-descriptor leak** when the video file
+  changes.
+- **Playback state** — DBus signals are cleaned up on disable, and unexpected
+  playback stops are recovered from.
+- The renderer is **no longer restarted when the monitor layout is
+  unchanged**.
+- **Orphaned renderer processes** are matched by argv when killed, so
+  unrelated processes are never touched.
+
+## Development
 
 See the [development guide](docs/dev.md) for instructions.
 
-### Translation
+Feel free to open an issue for problems or suggestions 🤗  
+Contributions to this fork are welcome! 🚀
 
-If you're interested in translating, you can help on [Hosted Weblate](https://hosted.weblate.org/projects/gnome-ext-hanabi/gnome-ext-hanabi/).
-
-[![Translation status](https://hosted.weblate.org/widget/gnome-ext-hanabi/gnome-ext-hanabi/multi-auto.svg)](https://hosted.weblate.org/engage/gnome-ext-hanabi/)
-
-### Contributors ✨
-
-<a href="https://github.com/jeffshee/gnome-ext-hanabi/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=jeffshee/gnome-ext-hanabi" />
-</a>
-
-Made with [contributors-img](https://contrib.rocks).  
 Icons made by [Freepik](http://www.freepik.com/) from [Flaticon](https://www.flaticon.com)
