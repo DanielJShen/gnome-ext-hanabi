@@ -271,21 +271,33 @@ export class GnomeShellOverride {
             'get_window_actors',
             originalMethod => {
                 thisRef.getAllWindowActors = () => originalMethod.call(global);
+                const filterRendererActors = (windowActors: Meta.WindowActor[]) =>
+                    windowActors.filter(
+                        (actor: Meta.WindowActor) => !actor.meta_window?.title?.includes(APPLICATION_ID)
+                    );
                 // Re-entrancy guard: if another extension's wrapper (e.g. a
                 // double-enabled DING instance that saved this wrapper as its
                 // "original") calls back into this wrapper while a call is in
-                // flight, return the last completed result instead of
-                // recursing until the stack overflows.
+                // flight, we must not descend into originalMethod again — in a
+                // live A→B→A cycle originalMethod *is* the other wrapper, so
+                // re-entering it recurses until the stack overflows. Instead,
+                // call the true original recorded at install time (shell's own
+                // method, which never calls back into extensions). Serving the
+                // last completed result — or [] before the first one exists —
+                // is only the fallback for when that is unknown, and could hide
+                // every window from the overview (gray overview).
                 let inFlight = false;
                 let lastResult: Meta.WindowActor[] | undefined;
                 return function (this: Shell.Global) {
-                    if (inFlight)
+                    if (inFlight) {
+                        const trueOriginal = trueOriginals.get(Shell.Global.prototype)?.get('get_window_actors');
+                        if (trueOriginal)
+                            return filterRendererActors(trueOriginal.call(this));
                         return lastResult ?? [];
+                    }
                     inFlight = true;
                     try {
-                        lastResult = originalMethod.call(this).filter(
-                            (actor: Meta.WindowActor) => !actor.meta_window?.title?.includes(APPLICATION_ID)
-                        );
+                        lastResult = filterRendererActors(originalMethod.call(this));
                         return lastResult;
                     } finally {
                         inFlight = false;
