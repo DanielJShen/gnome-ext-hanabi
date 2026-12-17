@@ -47,10 +47,15 @@ const BACKGROUND_RELOAD_REFRESH_DELAY_MS = 500;
 // originalMethod.call() overflows the stack ("too much recursion").
 const HANABI_WRAPPER = Symbol('hanabiWrapper');
 
+// A shell method as installed on a prototype: any receiver, any arguments,
+// any return. Named so the code never has to spell the `Function` type,
+// which the linter rejects because it accepts any function-like value.
+type ShellMethod = (...args: any[]) => any;
+
 // True originals of the methods Hanabi overrides, keyed per prototype object.
 // Lets overrideMethodSafely() restore the true original before wrapping a
 // stale Hanabi wrapper, so the call chain never grows.
-const trueOriginals = new WeakMap<object, Map<string, Function>>();
+const trueOriginals = new WeakMap<object, Map<string, ShellMethod>>();
 
 export class GnomeShellOverride {
     // Method patching, plus the original get_window_actors captured from our override of it
@@ -82,6 +87,10 @@ export class GnomeShellOverride {
      * Wrapping a wrapper would make InjectionManager save the wrapper as the
      * "original" and grow the call chain on every toggle cycle. If the true
      * original is unknown, the override is skipped so the chain cannot grow.
+     *
+     * @param {object} proto
+     * @param {string} methodName
+     * @param {Function} factory
      */
     private overrideMethodSafely(
         proto: object,
@@ -112,7 +121,7 @@ export class GnomeShellOverride {
             trueOriginals.set(proto, originals);
         }
         if (!originals.has(methodName))
-            originals.set(methodName, original as Function);
+            originals.set(methodName, original as ShellMethod);
 
         // InjectionManager.overrideMethod() takes a FACTORY, not a function
         // to install directly: it is invoked exactly once at install time as
@@ -181,6 +190,8 @@ export class GnomeShellOverride {
      * monitors in hiddenMonitors are faded out, the rest faded in. Passing an
      * empty set restores every wallpaper. The set is remembered, so wallpapers
      * injected afterwards start in the state current for their monitor.
+     *
+     * @param {Set<number>} hiddenMonitors
      */
     setWallpaperVisibility(hiddenMonitors: Set<number>): void {
         this.hiddenMonitors = new Set(hiddenMonitors);
@@ -287,7 +298,7 @@ export class GnomeShellOverride {
                 // failures fall back to the true original recorded at install
                 // time (when it is not the very function that just threw), then
                 // to the last completed result ([] before the first one).
-                const getTrueOriginal = (): Function | undefined => {
+                const getTrueOriginal = (): ShellMethod | undefined => {
                     const trueOriginal = trueOriginals.get(Shell.Global.prototype)?.get('get_window_actors');
                     return trueOriginal && trueOriginal !== originalMethod ? trueOriginal : undefined;
                 };
@@ -339,9 +350,8 @@ export class GnomeShellOverride {
                 };
 
                 return function (this: Shell.Global) {
-                    if (inFlight) {
+                    if (inFlight)
                         return callTrueOriginal(this, true) ?? lastResult ?? [];
-                    }
                     inFlight = true;
                     try {
                         lastResult = filterRendererActors(originalMethod.call(this));
