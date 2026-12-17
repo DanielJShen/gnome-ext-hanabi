@@ -270,11 +270,48 @@ export class GnomeShellOverride {
             Shell.Global.prototype,
             'get_window_actors',
             originalMethod => {
-                thisRef.getAllWindowActors = () => originalMethod.call(global);
                 const filterRendererActors = (windowActors: Meta.WindowActor[]) =>
                     windowActors.filter(
                         (actor: Meta.WindowActor) => !actor.meta_window?.title?.includes(APPLICATION_ID)
                     );
+
+                // originalMethod may be another extension's wrapper (e.g. DING),
+                // and such a wrapper can be left broken by its own
+                // disable()/enable() cycles: DING restores the prototype to the
+                // original it saved and clears replaceData, so a later toggle can
+                // leave this wrapper calling a DING wrapper whose saved original
+                // is gone — the DING wrapper then throws on every call (live
+                // trace: "replaceData.old_get_window_actors is undefined" from
+                // overview._onRestacked(), leaving a gray overview stuck until
+                // logout). A throw must never propagate through this wrapper, so
+                // failures fall back to the true original recorded at install
+                // time (when it is not the very function that just threw), then
+                // to the last completed result ([] before the first one).
+                const getTrueOriginal = (): Function | undefined => {
+                    const trueOriginal = trueOriginals.get(Shell.Global.prototype)?.get('get_window_actors');
+                    return trueOriginal && trueOriginal !== originalMethod ? trueOriginal : undefined;
+                };
+
+                let brokenChainLogged = false;
+                const reportBrokenChain = (err: unknown): void => {
+                    if (!brokenChainLogged) {
+                        brokenChainLogged = true;
+                        logger.error('get_window_actors: a wrapper in the call chain failed; serving fallback results (toggle the offending extension or re-log in to clear it)', err);
+                    }
+                };
+
+                const callTrueOriginal = (receiver: Shell.Global, filtered: boolean): Meta.WindowActor[] | undefined => {
+                    const trueOriginal = getTrueOriginal();
+                    if (!trueOriginal)
+                        return undefined;
+                    try {
+                        const result = trueOriginal.call(receiver) as Meta.WindowActor[];
+                        return filtered ? filterRendererActors(result) : result;
+                    } catch {
+                        return undefined;
+                    }
+                };
+
                 // Re-entrancy guard: if another extension's wrapper (e.g. a
                 // double-enabled DING instance that saved this wrapper as its
                 // "original") calls back into this wrapper while a call is in
@@ -282,23 +319,36 @@ export class GnomeShellOverride {
                 // live A→B→A cycle originalMethod *is* the other wrapper, so
                 // re-entering it recurses until the stack overflows. Instead,
                 // call the true original recorded at install time (shell's own
-                // method, which never calls back into extensions). Serving the
-                // last completed result — or [] before the first one exists —
-                // is only the fallback for when that is unknown, and could hide
-                // every window from the overview (gray overview).
+                // method, which never calls back into extensions); on any
+                // failure, fall back to the last completed result ([] before
+                // the first one), which could hide every window from the
+                // overview (gray overview) but keeps the shell alive.
                 let inFlight = false;
                 let lastResult: Meta.WindowActor[] | undefined;
+
+                // LiveWallpaper finds its renderer windows through the
+                // unfiltered list; it must not throw either when the chain is
+                // broken.
+                thisRef.getAllWindowActors = () => {
+                    try {
+                        return originalMethod.call(global);
+                    } catch (e) {
+                        reportBrokenChain(e);
+                        return callTrueOriginal(global, false) ?? [];
+                    }
+                };
+
                 return function (this: Shell.Global) {
                     if (inFlight) {
-                        const trueOriginal = trueOriginals.get(Shell.Global.prototype)?.get('get_window_actors');
-                        if (trueOriginal)
-                            return filterRendererActors(trueOriginal.call(this));
-                        return lastResult ?? [];
+                        return callTrueOriginal(this, true) ?? lastResult ?? [];
                     }
                     inFlight = true;
                     try {
                         lastResult = filterRendererActors(originalMethod.call(this));
                         return lastResult;
+                    } catch (e) {
+                        reportBrokenChain(e);
+                        return callTrueOriginal(this, true) ?? lastResult ?? [];
                     } finally {
                         inFlight = false;
                     }
