@@ -66,12 +66,21 @@ const trueOriginals = new WeakMap<object, Map<string, ShellMethod>>();
 // shell_global_get_window_actors(): skip destroyed actors, keep compositor
 // order; not overridable by extensions. undefined if even this fails (e.g.
 // early startup), so callers fall through to their cached results instead.
+// Its failure is rare but silent (callers just serve cached results), so
+// log the first one: it tells a future blackout apart from a destroyed
+// renderer window, which leaves this enumeration working but window-less.
+let enumerationFailedLogged = false;
+
 const enumerateCompositorWindowActors = (): Meta.WindowActor[] | undefined => {
     try {
         // The GIR types this as Clutter.Actor[]; C returns MetaWindowActors.
         const actors = global.compositor.get_window_actors() as Meta.WindowActor[];
         return actors.filter((actor: Meta.WindowActor) => !actor.is_destroyed());
-    } catch {
+    } catch (e) {
+        if (!enumerationFailedLogged) {
+            enumerationFailedLogged = true;
+            logger.warn('compositor window-actor enumeration failed; serving cached results', e);
+        }
         return undefined;
     }
 };
@@ -94,8 +103,13 @@ export class GnomeShellOverride {
     private settings: Gio.Settings;
     private settingsChangedIds: number[] = [];
 
-    constructor(settings: Gio.Settings) {
+    // Passed through to each LiveWallpaper; invoked when the renderer window
+    // stays missing past the starvation timeout (see wallpaper.ts).
+    private onRendererStarved?: () => void;
+
+    constructor(settings: Gio.Settings, onRendererStarved?: () => void) {
         this.settings = settings;
+        this.onRendererStarved = onRendererStarved;
     }
 
     /**
@@ -245,7 +259,8 @@ export class GnomeShellOverride {
                     this.wallpaperActor = new LiveWallpaper(
                         backgroundActor as Meta.BackgroundActor,
                         thisRef.settings,
-                        thisRef.getAllWindowActors
+                        thisRef.getAllWindowActors,
+                        thisRef.onRendererStarved
                     );
                     thisRef.wallpaperActors.add(this.wallpaperActor);
 

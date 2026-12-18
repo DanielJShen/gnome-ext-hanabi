@@ -34,6 +34,11 @@ const logger = new Logger('wallpaper');
 const BACKGROUND_FADE_ANIMATION_TIME = 1000;
 // Interval for polling until the renderer window appears (ms).
 const RENDERER_POLL_INTERVAL_MS = 1000;
+// How long the renderer window may stay missing before the renderer is
+// presumed starved — e.g. its window actor was destroyed while the process
+// stayed alive, leaving nothing to clone — and restarted via
+// onRendererStarved. It normally appears within seconds of launch.
+const RENDERER_STARVATION_TIMEOUT_MS = 30000;
 
 export const LiveWallpaper = GObject.registerClass(
     class LiveWallpaper extends St.Widget {
@@ -50,10 +55,16 @@ export const LiveWallpaper = GObject.registerClass(
         // Returns all window actors unfiltered (renderer windows are hidden from the
         // public get_window_actors by GnomeShellOverride); injected so getRenderer can find them.
         private getWindowActors: () => Meta.WindowActor[];
+        // Invoked when the poll in applyWallpaper gives up on a missing
+        // renderer window; the extension restarts the renderer process.
+        private onRendererStarved?: () => void;
 
         // Lifecycle bookkeeping, cleaned up on destroy.
         private isDisposed = false;
         private rendererPollTimeoutId = 0;
+        // Monotonic time (µs) at which the in-flight renderer poll gives up
+        // and requests a renderer restart; 0 while no poll is in flight.
+        private rendererStarveDeadlineAt = 0;
         private settingsChangedIds: number[] = [];
 
         // The wallpaper clone and its source-destroy handler.
@@ -72,7 +83,8 @@ export const LiveWallpaper = GObject.registerClass(
         constructor(
             backgroundActor: Meta.BackgroundActor,
             settings: Gio.Settings,
-            getWindowActors: () => Meta.WindowActor[]
+            getWindowActors: () => Meta.WindowActor[],
+            onRendererStarved?: () => void
         ) {
             super({
                 layout_manager: new Clutter.BinLayout(),
@@ -87,6 +99,7 @@ export const LiveWallpaper = GObject.registerClass(
             this.monitorIndex = this.backgroundActor.monitor;
             this.settings = settings;
             this.getWindowActors = getWindowActors;
+            this.onRendererStarved = onRendererStarved;
 
             this.connect('destroy', () => {
                 this.isDisposed = true;
@@ -209,18 +222,36 @@ export const LiveWallpaper = GObject.registerClass(
                     this.fade(this.wallpaperVisible);
                     logger.debug('Wallpaper applied');
                     this.rendererPollTimeoutId = 0;
+                    this.rendererStarveDeadlineAt = 0;
                     return false;
                 } else {
+                    // No renderer window: ask the extension to restart it and
+                    // re-arm the deadline, so restarts that do not help are
+                    // retried (see RENDERER_STARVATION_TIMEOUT_MS). The
+                    // extension logs when it acts; a declined restart (e.g.
+                    // lock-screen suspension) adds nothing to the journal.
+                    const now = GLib.get_monotonic_time();
+                    if (this.rendererStarveDeadlineAt && now >= this.rendererStarveDeadlineAt) {
+                        this.rendererStarveDeadlineAt =
+                            now + RENDERER_STARVATION_TIMEOUT_MS * 1000;
+                        this.onRendererStarved?.();
+                    }
                     return true;
                 }
             };
 
             if (operation()) {
-                this.rendererPollTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    RENDERER_POLL_INTERVAL_MS,
-                    operation
-                );
+                // Arm only when no poll is in flight; re-arming over a live
+                // source would leak it.
+                if (!this.rendererPollTimeoutId) {
+                    this.rendererStarveDeadlineAt =
+                        GLib.get_monotonic_time() + RENDERER_STARVATION_TIMEOUT_MS * 1000;
+                    this.rendererPollTimeoutId = GLib.timeout_add(
+                        GLib.PRIORITY_DEFAULT,
+                        RENDERER_POLL_INTERVAL_MS,
+                        operation
+                    );
+                }
             }
         }
 

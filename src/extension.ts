@@ -105,7 +105,10 @@ export default class HanabiExtension extends Extension {
         );
         this.signalConnections.push([this.settings, rendererGpuChangedId]);
 
-        this.shellOverride = new GnomeShellOverride(this.settings);
+        this.shellOverride = new GnomeShellOverride(
+            this.settings,
+            () => this.recoverFromRendererStarvation()
+        );
         this.windowManager = new WindowManager();
         this.autoPause = new AutoPause(this);
 
@@ -218,6 +221,25 @@ export default class HanabiExtension extends Extension {
         this.rendererSuspended = false;
         if (this.isEnabled && !this.currentProcess)
             this.launchRenderer();
+    }
+
+    /**
+     * Renderer starved (see RENDERER_STARVATION_TIMEOUT_MS in wallpaper.ts):
+     * its window actor was likely destroyed while the process stayed alive,
+     * leaving wait_async silent. Kill the process — its wait_async then
+     * relaunches it — or launch a fresh one if none is pending.
+     */
+    private recoverFromRendererStarvation(): void {
+        if (!this.isEnabled || this.rendererSuspended)
+            return;
+
+        if (this.currentProcess) {
+            logger.warn('Renderer starved (process alive, window missing); restarting renderer');
+            this.killCurrentProcess();
+        } else if (!this.launchRendererTimeoutId) {
+            logger.warn('Renderer starved (no renderer process); launching renderer');
+            this.launchRenderer();
+        }
     }
 
     private launchRenderer(): void {
