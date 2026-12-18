@@ -94,6 +94,8 @@ let windowed = false;
 let isDebugMode = extSettings?.get_boolean('debug-mode') ?? true;
 let changeWallpaperTimerId: number | null = null;
 
+const MEDIA_SWAP_GRACE_MS = 3000;
+
 const listWallpaperVideos = (directoryPath: string): string[] => {
     const videoPaths: string[] = [];
     const dir = Gio.File.new_for_path(directoryPath);
@@ -164,6 +166,11 @@ const HanabiRenderer = GObject.registerClass(
         private mediaSignalIds: number[];
         private loopTimerId: number;
         private mediaDuration: number;
+        private pendingMediaSwap: {
+            media: Gtk.MediaFile,
+            preparedId: number,
+            timeoutId: number,
+        } | null;
 
         private dbus: any;
         private display: Gdk.Display | null;
@@ -190,6 +197,7 @@ const HanabiRenderer = GObject.registerClass(
             this.mediaSignalIds = [];
             this.loopTimerId = 0;
             this.mediaDuration = 0;
+            this.pendingMediaSwap = null;
             this.dbus = null;
             this.display = null;
             this.monitors = [];
@@ -564,12 +572,7 @@ const HanabiRenderer = GObject.registerClass(
             // Set the volume and mute after prepared, otherwise it won't work.
             this.mediaSignalIds.push(
                 this.media.connect('notify::prepared', () => {
-                    if (!this.media || !this.media.prepared)
-                        return;
-                    this.mediaDuration = this.media.get_duration();
-                    this.setVolume(volume);
-                    this.setMute(mute);
-                    this.maybeSeekRandomMedia();
+                    this.onMediaPrepared(this.media);
                 })
             );
 
@@ -597,6 +600,15 @@ const HanabiRenderer = GObject.registerClass(
                     }
                 })
             );
+        }
+
+        private onMediaPrepared(media: Gtk.MediaFile | null): void {
+            if (!media || !media.prepared)
+                return;
+            this.mediaDuration = media.get_duration();
+            this.setVolume(volume);
+            this.setMute(mute);
+            this.maybeSeekRandomMedia();
         }
 
         /**
@@ -627,23 +639,61 @@ const HanabiRenderer = GObject.registerClass(
             }
         }
 
-        // Recreate the GtkMediaFile object for a new file path.
-        // Detaches existing pictures first to avoid assertions on disposed paintables,
-        // disconnects signals from the old media, and cleanly disposes the old stream
-        // to release file descriptors before creating the new GtkMediaFile.
+        // No-flash recreate: the old media keeps playing while a replacement
+        // is created and prerolled (PAUSED, no audio), and swaps in on
+        // 'prepared' — or after a grace period so rotation never stalls.
         private recreateGtkMedia(_videoPath: string): void {
+            this.cancelPendingMediaSwap();
+
+            const replacement = Gtk.MediaFile.new_for_filename(_videoPath);
+
+            const preparedId = replacement.connect('notify::prepared', () => {
+                // 'prepared' also notifies FALSE on stream resets; swap only when true.
+                if (!replacement.prepared)
+                    return;
+                this.performMediaSwap(replacement);
+            });
+            const timeoutId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                MEDIA_SWAP_GRACE_MS,
+                () => {
+                    this.performMediaSwap(replacement);
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+
+            this.pendingMediaSwap = {media: replacement, preparedId, timeoutId};
+        }
+
+        private performMediaSwap(replacement: Gtk.MediaFile): void {
+            // Idempotent: both the 'prepared' notify and the grace timeout
+            // call this; only the first call for a replacement acts.
+            const swap = this.pendingMediaSwap;
+            if (!swap || swap.media !== replacement)
+                return;
+            this.pendingMediaSwap = null;
+
+            try {
+                replacement.disconnect(swap.preparedId);
+            } catch {
+                // Ignore already-disconnected listeners
+            }
+            GLib.source_remove(swap.timeoutId);
+
+            const old = this.media;
+
             this.stopLoopWatcher();
             this.mediaDuration = 0;
 
-            // 1. Detach old paintable from all pictures FIRST to prevent GdkPaintable assertions
+            // 1. Detach the old paintable FIRST; GdkPaintable asserts when disposed.
             if (this.pictures)
                 this.pictures.forEach(p => p.set_paintable(null));
 
-            // 2. Disconnect signals from the old media object so callbacks don't fire during disposal
-            if (this.mediaSignalIds && this.media) {
+            // 2. Disconnect the old media's signals so callbacks don't fire during disposal.
+            if (old && this.mediaSignalIds.length > 0) {
                 this.mediaSignalIds.forEach(id => {
                     try {
-                        this.media?.disconnect(id);
+                        old.disconnect(id);
                     } catch {
                         // Ignore disconnected signals
                     }
@@ -651,27 +701,52 @@ const HanabiRenderer = GObject.registerClass(
                 this.mediaSignalIds = [];
             }
 
-            // 3. Clean up the old media object and force FD release
-            if (this.media) {
+            // 3. Dispose the old media (releases its FD); stream_unprepared()
+            //    only if prepared — GStreamer asserts otherwise.
+            if (old) {
                 try {
-                    const old = this.media;
                     this.media = null;
                     this.sharedPaintable = null;
-                    old.stream_unprepared();
+                    if (old.prepared)
+                        old.stream_unprepared();
                     old.run_dispose();
                 } catch {
                     // Ignore dispose errors
                 }
             }
 
-            // 4. Create new GtkMediaFile and reconnect
-            this.media = Gtk.MediaFile.new_for_filename(_videoPath);
+            this.media = replacement;
+            this.sharedPaintable = replacement;
             this.connectGtkMediaSignals();
-            this.sharedPaintable = this.media;
 
-            // 5. Reattach new paintable to all pictures
             if (this.pictures)
                 this.pictures.forEach(p => p.set_paintable(this.sharedPaintable));
+
+            // 4. Apply the post-prepare state directly: its 'prepared' fired
+            //    before the general signals were connected.
+            this.onMediaPrepared(replacement);
+
+            // 5. Start playback; the preroll completed in PAUSED, so no audio yet.
+            this.setPlay();
+        }
+
+        private cancelPendingMediaSwap(): void {
+            const swap = this.pendingMediaSwap;
+            if (!swap)
+                return;
+            this.pendingMediaSwap = null;
+
+            GLib.source_remove(swap.timeoutId);
+            try {
+                swap.media.disconnect(swap.preparedId);
+            } catch {
+                // Ignore already-disconnected listeners
+            }
+            try {
+                swap.media.run_dispose();
+            } catch {
+                // Ignore dispose errors
+            }
         }
 
         private exportDbus(): void {
