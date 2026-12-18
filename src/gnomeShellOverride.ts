@@ -57,6 +57,25 @@ type ShellMethod = (...args: any[]) => any;
 // stale Hanabi wrapper, so the call chain never grows.
 const trueOriginals = new WeakMap<object, Map<string, ShellMethod>>();
 
+// Last-resort enumeration for when the get_window_actors chain is broken and
+// no usable true original remains: if Hanabi captured a third-party wrapper
+// (DING's) as its original and that wrapper's disable()/enable() cycles left
+// it broken, the recorded true original is the thrower itself, gets excluded,
+// and the chain collapses to [] — the wallpaper goes black because
+// LiveWallpaper never finds its renderer window. Mirrors mutter's
+// shell_global_get_window_actors(): skip destroyed actors, keep compositor
+// order; not overridable by extensions. undefined if even this fails (e.g.
+// early startup), so callers fall through to their cached results instead.
+const enumerateCompositorWindowActors = (): Meta.WindowActor[] | undefined => {
+    try {
+        // The GIR types this as Clutter.Actor[]; C returns MetaWindowActors.
+        const actors = global.compositor.get_window_actors() as Meta.WindowActor[];
+        return actors.filter((actor: Meta.WindowActor) => !actor.is_destroyed());
+    } catch {
+        return undefined;
+    }
+};
+
 export class GnomeShellOverride {
     // Method patching, plus the original get_window_actors captured from our override of it
     // (the override hides renderer windows, so LiveWallpaper uses this to still find them).
@@ -295,9 +314,11 @@ export class GnomeShellOverride {
                 // trace: "replaceData.old_get_window_actors is undefined" from
                 // overview._onRestacked(), leaving a gray overview stuck until
                 // logout). A throw must never propagate through this wrapper, so
-                // failures fall back to the true original recorded at install
-                // time (when it is not the very function that just threw), then
-                // to the last completed result ([] before the first one).
+                // failures fall back in order to the true original recorded at
+                // install time (when it is not the very function that just
+                // threw), then direct compositor enumeration (immune to broken
+                // wrappers — see enumerateCompositorWindowActors), then the
+                // last filtered result ([] before the first one).
                 const getTrueOriginal = (): ShellMethod | undefined => {
                     const trueOriginal = trueOriginals.get(Shell.Global.prototype)?.get('get_window_actors');
                     return trueOriginal && trueOriginal !== originalMethod ? trueOriginal : undefined;
@@ -329,36 +350,48 @@ export class GnomeShellOverride {
                 // flight, we must not descend into originalMethod again — in a
                 // live A→B→A cycle originalMethod *is* the other wrapper, so
                 // re-entering it recurses until the stack overflows. Instead,
-                // call the true original recorded at install time (shell's own
-                // method, which never calls back into extensions); on any
-                // failure, fall back to the last completed result ([] before
-                // the first one), which could hide every window from the
-                // overview (gray overview) but keeps the shell alive.
+                // use callOriginalWithFallback, which keeps the shell alive
+                // even when the chain is broken.
                 let inFlight = false;
-                let lastResult: Meta.WindowActor[] | undefined;
+                let lastFilteredResult: Meta.WindowActor[] | undefined;
+
+                // Fallback path used whenever originalMethod cannot be called
+                // normally: a throw (broken chain) or a re-entrant call in
+                // flight. `filtered` excludes renderer windows (public
+                // wrapper) or keeps them (LiveWallpaper's accessor).
+                const callOriginalWithFallback = (receiver: Shell.Global, filtered: boolean): Meta.WindowActor[] => {
+                    const trueResult = callTrueOriginal(receiver, filtered);
+                    if (trueResult)
+                        return trueResult;
+                    const enumerated = enumerateCompositorWindowActors();
+                    if (enumerated)
+                        return filtered ? filterRendererActors(enumerated) : enumerated;
+                    return lastFilteredResult ?? [];
+                };
 
                 // LiveWallpaper finds its renderer windows through the
-                // unfiltered list; it must not throw either when the chain is
-                // broken.
+                // unfiltered list; it must not throw either, so it serves the
+                // same fallback chain unfiltered (the stale filtered result
+                // in its tail is harmless: it never contains the renderer).
                 thisRef.getAllWindowActors = () => {
                     try {
                         return originalMethod.call(global);
                     } catch (e) {
                         reportBrokenChain(e);
-                        return callTrueOriginal(global, false) ?? [];
+                        return callOriginalWithFallback(global, false);
                     }
                 };
 
                 return function (this: Shell.Global) {
                     if (inFlight)
-                        return callTrueOriginal(this, true) ?? lastResult ?? [];
+                        return callOriginalWithFallback(this, true);
                     inFlight = true;
                     try {
-                        lastResult = filterRendererActors(originalMethod.call(this));
-                        return lastResult;
+                        lastFilteredResult = filterRendererActors(originalMethod.call(this));
+                        return lastFilteredResult;
                     } catch (e) {
                         reportBrokenChain(e);
-                        return callTrueOriginal(this, true) ?? lastResult ?? [];
+                        return callOriginalWithFallback(this, true);
                     } finally {
                         inFlight = false;
                     }
@@ -470,6 +503,17 @@ export class GnomeShellOverride {
         this.settingsChangedIds = [];
 
         this.injectionManager.clear();
+
+        // clear() can restore a broken third-party wrapper (the "original"
+        // Hanabi captured at enable time). Probe the pure query once so the
+        // breakage surfaces as one clear warning here instead of uncaught
+        // JS ERRORs from every later call site.
+        try {
+            Shell.Global.prototype.get_window_actors.call(global);
+        } catch (e) {
+            logger.warn('get_window_actors is left broken by a third-party extension after disabling Hanabi; log out and back in (or toggle the offending extension) to clear it', e);
+        }
+
         this.reloadBackgrounds();
         // Forget per-monitor visibility; the pause module recomputes it on the
         // next enable().
