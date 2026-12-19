@@ -53,6 +53,9 @@ export default class HanabiExtension extends Extension {
     // Renderer subprocess and its relaunch timeout.
     private currentProcess: WaylandSubprocess | null = null;
     private launchRendererTimeoutId = 0;
+    // Bumped whenever the tracked process is killed or replaced, so a
+    // wait_async callback from a superseded process recognises it is stale.
+    private launchGeneration = 0;
     private reloadTime = RENDERER_RELOAD_DELAY_MS;
     // Last seen monitor layout, to ignore 'monitors-changed' signals that change nothing.
     private lastMonitorLayout = '';
@@ -185,9 +188,7 @@ export default class HanabiExtension extends Extension {
         this.signalConnections.push([this.settings!, showOnLockScreenChangedId]);
 
         this.isEnabled = true;
-        if (this.launchRendererTimeoutId)
-            GLib.source_remove(this.launchRendererTimeoutId);
-
+        this.cancelPendingLaunch();
         this.launchRenderer();
     }
 
@@ -206,12 +207,9 @@ export default class HanabiExtension extends Extension {
             return;
         logger.debug('Suspending renderer (lock screen)');
         this.rendererSuspended = true;
-        if (this.launchRendererTimeoutId) {
-            GLib.source_remove(this.launchRendererTimeoutId);
-            this.launchRendererTimeoutId = 0;
-        }
-        if (this.currentProcess?.subprocess)
-            this.currentProcess.subprocess.send_signal(15);
+        // killCurrentProcess() cancels any pending relaunch and, because the
+        // renderer is suspended, does not schedule a new one.
+        this.killCurrentProcess();
     }
 
     private resumeRenderer(): void {
@@ -219,15 +217,17 @@ export default class HanabiExtension extends Extension {
             return;
         logger.debug('Resuming renderer');
         this.rendererSuspended = false;
-        if (this.isEnabled && !this.currentProcess)
+        if (this.isEnabled && !this.currentProcess) {
+            this.cancelPendingLaunch();
             this.launchRenderer();
+        }
     }
 
     /**
      * Renderer starved (see RENDERER_STARVATION_TIMEOUT_MS in wallpaper.ts):
      * its window actor was likely destroyed while the process stayed alive,
-     * leaving wait_async silent. Kill the process — its wait_async then
-     * relaunches it — or launch a fresh one if none is pending.
+     * leaving wait_async silent. Kill the process — which schedules the
+     * relaunch itself — or launch a fresh one if none is pending.
      */
     private recoverFromRendererStarvation(): void {
         if (!this.isEnabled || this.rendererSuspended)
@@ -250,6 +250,15 @@ export default class HanabiExtension extends Extension {
         if (videoPath === '')
             this.openPreferences();
 
+        // Launching over a live process would orphan it: its wait_async is
+        // superseded and nothing left to kill it. Replace it instead.
+        if (this.currentProcess?.subprocess) {
+            logger.warn('Launching renderer over a live one; replacing it');
+            this.currentProcess.cancellable?.cancel();
+            this.currentProcess.subprocess.send_signal(15);
+        }
+
+        const generation = ++this.launchGeneration;
         logger.debug(`Launching renderer (video: ${videoPath})`);
 
         this.reloadTime = RENDERER_RELOAD_DELAY_MS;
@@ -282,7 +291,7 @@ export default class HanabiExtension extends Extension {
 
         this.currentProcess.subprocess!.wait_async(null, (obj, res) => {
             obj!.wait_finish(res);
-            if (!this.currentProcess || obj !== this.currentProcess.subprocess)
+            if (generation !== this.launchGeneration)
                 return;
 
             if (obj!.get_if_exited()) {
@@ -297,19 +306,7 @@ export default class HanabiExtension extends Extension {
 
             if (this.isEnabled && !this.rendererSuspended) {
                 logger.debug(`Renderer exited; relaunching in ${this.reloadTime}ms`);
-
-                if (this.launchRendererTimeoutId)
-                    GLib.source_remove(this.launchRendererTimeoutId);
-
-                this.launchRendererTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    this.reloadTime,
-                    () => {
-                        this.launchRendererTimeoutId = 0;
-                        this.launchRenderer();
-                        return false;
-                    }
-                );
+                this.scheduleRelaunch();
             }
         });
     }
@@ -317,6 +314,9 @@ export default class HanabiExtension extends Extension {
     disable(): void {
         logger.debug('Disabling');
 
+        // Before killing anything, so neither killCurrentProcess nor a late
+        // wait_async callback can schedule a relaunch.
+        this.isEnabled = false;
         this.killCurrentProcess();
         this.rendererSuspended = false;
 
@@ -345,28 +345,41 @@ export default class HanabiExtension extends Extension {
             .join(';');
     }
 
-    private killCurrentProcess(): void {
+    private cancelPendingLaunch(): void {
         if (this.launchRendererTimeoutId) {
             GLib.source_remove(this.launchRendererTimeoutId);
             this.launchRendererTimeoutId = 0;
-            if (this.isEnabled) {
-                this.launchRendererTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    this.reloadTime,
-                    () => {
-                        this.launchRendererTimeoutId = 0;
-                        this.launchRenderer();
-                        return false;
-                    }
-                );
-            }
         }
+    }
+
+    private scheduleRelaunch(): void {
+        this.cancelPendingLaunch();
+        this.launchRendererTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            this.reloadTime,
+            () => {
+                this.launchRendererTimeoutId = 0;
+                if (this.isEnabled && !this.rendererSuspended)
+                    this.launchRenderer();
+                return false;
+            }
+        );
+    }
+
+    private killCurrentProcess(): void {
+        this.launchGeneration++;
+        this.cancelPendingLaunch();
 
         if (this.currentProcess?.subprocess) {
             logger.debug('Killing current renderer process');
             this.currentProcess.cancellable?.cancel();
             this.currentProcess.subprocess.send_signal(15);
         }
+        this.currentProcess = null;
+        this.windowManager?.setWaylandClient(null);
+
+        if (this.isEnabled && !this.rendererSuspended)
+            this.scheduleRelaunch();
     }
 
     private killAllProcesses(): void {
