@@ -96,6 +96,12 @@ let changeWallpaperTimerId: number | null = null;
 
 const MEDIA_SWAP_GRACE_MS = 3000;
 
+// Playback health probe: after an automatic start (initial launch or media
+// swap) playback must begin within seconds. How often, and for how long,
+// to check and nudge a start that never took effect before giving up.
+const PLAYBACK_PROBE_INTERVAL_MS = 10_000;
+const PLAYBACK_PROBE_MAX_ATTEMPTS = 6;
+
 const listWallpaperVideos = (directoryPath: string): string[] => {
     const videoPaths: string[] = [];
     const dir = Gio.File.new_for_path(directoryPath);
@@ -172,6 +178,12 @@ const HanabiRenderer = GObject.registerClass(
             timeoutId: number,
         } | null;
 
+        // True while an automatic playback start (initial launch or post-
+        // swap) has not been confirmed by 'notify::playing' yet; the health
+        // probe retries while this is set (see schedulePlaybackProbe).
+        private autoStartPending: boolean;
+        private playbackProbeId: number;
+
         private dbus: any;
         private display: Gdk.Display | null;
         private monitors: Gdk.Monitor[];
@@ -198,6 +210,8 @@ const HanabiRenderer = GObject.registerClass(
             this.loopTimerId = 0;
             this.mediaDuration = 0;
             this.pendingMediaSwap = null;
+            this.autoStartPending = false;
+            this.playbackProbeId = 0;
             this.dbus = null;
             this.display = null;
             this.monitors = [];
@@ -212,10 +226,17 @@ const HanabiRenderer = GObject.registerClass(
                         (_, i) => this.display!.get_monitors().get_item(i) as Gdk.Monitor)
                     : [];
 
+                // A missing display or zero monitors silently yields zero
+                // windows — buildUI() still logs its completion line — so
+                // without this the journal cannot tell "nothing to build"
+                // from "built but never mapped".
+                console.log(`activate: display=${this.display ? 'present' : 'MISSING'}, monitors=${this.monitors.length}`);
+
                 if (!app.activeWindow) {
                     this.maybeStartRandomWallpaper();
                     this.buildUI();
                     this.hanabiWindows.forEach(window => window.present());
+                    console.log(`activate: presented ${this.hanabiWindows.length} window(s)`);
                 }
             });
 
@@ -424,7 +445,19 @@ const HanabiRenderer = GObject.registerClass(
                 });
                 window._setup(widget, gdkMonitor);
                 this.hanabiWindows.push(window);
+
+                // A window that never maps leaves the shell with no window
+                // actor to clone, so its watchdog restarts the renderer in
+                // a loop while nothing is drawn; the map/unmap lines make
+                // that failure mode visible in the journal.
+                window.connect('map', () =>
+                    console.log(`renderer window #${index} mapped`)
+                );
+                window.connect('unmap', () =>
+                    console.log(`renderer window #${index} unmapped`)
+                );
             });
+            console.log(`buildUI: ${this.hanabiWindows.length} window(s) for ${this.monitors.length} monitor(s)`);
             console.log(`using ${this.gstImplName} for video output`);
         }
 
@@ -553,6 +586,7 @@ const HanabiRenderer = GObject.registerClass(
             const widget = this.getWidgetFromSharedPaintable()!;
 
             this.markRandomStartPending();
+            this.schedulePlaybackProbe();
             this.setPlay();
             this.setAutoWallpaper();
 
@@ -576,6 +610,17 @@ const HanabiRenderer = GObject.registerClass(
                 })
             );
 
+            // Stream errors (unreadable file, decode failure, missing codec)
+            // surface here. Without this handler they are silent: the media
+            // simply never plays and isPlaying stays false forever.
+            this.mediaSignalIds.push(
+                this.media.connect('notify::error', (media: Gtk.MediaFile) => {
+                    const error = media.get_error();
+                    if (error)
+                        console.error(`media error (${videoPath}): ${error.message}`);
+                })
+            );
+
             // Monitor playing state.
             this.mediaSignalIds.push(
                 this.media.connect('notify::playing', (media: Gtk.MediaFile) => {
@@ -584,10 +629,14 @@ const HanabiRenderer = GObject.registerClass(
                         'isPlayingChanged',
                         new GLib.Variant('(b)', [this.playing])
                     );
-                    if (this.playing)
+                    if (this.playing) {
+                        // Playback confirmed: the automatic-start probe's
+                        // job is done.
+                        this.stopPlaybackProbe();
                         this.startLoopWatcher();
-                    else
+                    } else {
                         this.stopLoopWatcher();
+                    }
                 })
             );
 
@@ -637,6 +686,71 @@ const HanabiRenderer = GObject.registerClass(
                 GLib.source_remove(this.loopTimerId);
                 this.loopTimerId = 0;
             }
+        }
+
+        // Health probe for automatic playback starts: after the initial
+        // launch or a media swap, playback must begin within seconds. A
+        // stuck start (never prepared, lost play request) leaves isPlaying
+        // false forever with the process alive, and the shell's starvation
+        // watchdog cannot see it — the window may be perfectly fine. Log
+        // the full media state at warn level — no other log line reports
+        // why a start never took effect — and nudge the stream with
+        // play()/seek(), for a bounded number of attempts, then give up.
+        //
+        // Callers arm this BEFORE the start request: a playback
+        // confirmation (notify::playing) cancels the probe, so a stream
+        // that starts immediately is never probed.
+        private schedulePlaybackProbe(): void {
+            this.stopPlaybackProbe();
+            this.autoStartPending = true;
+            let attempts = 0;
+
+            this.playbackProbeId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                PLAYBACK_PROBE_INTERVAL_MS,
+                () => {
+                    if (!this.autoStartPending || !this.media || this.playing) {
+                        this.stopPlaybackProbe();
+                        return GLib.SOURCE_REMOVE;
+                    }
+
+                    attempts++;
+                    const media = this.media;
+                    const error = media.get_error();
+                    console.warn(
+                        `playback probe ${attempts}/${PLAYBACK_PROBE_MAX_ATTEMPTS}: ` +
+                        `not playing (prepared=${media.prepared}, ended=${media.ended}, ` +
+                        `timestamp=${media.get_timestamp()}, duration=${media.get_duration()}, ` +
+                        `error=${error ? error.message : 'none'}) file=${videoPath}`
+                    );
+
+                    if (attempts >= PLAYBACK_PROBE_MAX_ATTEMPTS) {
+                        console.warn(`playback probe: giving up after ${PLAYBACK_PROBE_MAX_ATTEMPTS} attempts`);
+                        this.stopPlaybackProbe();
+                        return GLib.SOURCE_REMOVE;
+                    }
+
+                    // A lost play request or a stream sitting at EOS can
+                    // both be cleared by replaying from 0. A real stream
+                    // error is not retryable here — the notify::error
+                    // handler above has logged it, and recovery belongs to
+                    // the file rotation.
+                    if (!error) {
+                        if (media.ended)
+                            media.seek(0);
+                        media.play();
+                    }
+                    return GLib.SOURCE_CONTINUE;
+                }
+            );
+        }
+
+        private stopPlaybackProbe(): void {
+            if (this.playbackProbeId) {
+                GLib.source_remove(this.playbackProbeId);
+                this.playbackProbeId = 0;
+            }
+            this.autoStartPending = false;
         }
 
         // No-flash recreate: the old media keeps playing while a replacement
@@ -727,6 +841,7 @@ const HanabiRenderer = GObject.registerClass(
             this.onMediaPrepared(replacement);
 
             // 5. Start playback; the preroll completed in PAUSED, so no audio yet.
+            this.schedulePlaybackProbe();
             this.setPlay();
         }
 
@@ -825,6 +940,10 @@ const HanabiRenderer = GObject.registerClass(
         }
 
         setPause(): void {
+            // An explicit pause ends any automatic-start probe: the probe
+            // must never resume playback the user or the auto-pause module
+            // (src/autoPause.ts) requested.
+            this.stopPlaybackProbe();
             if (this.play) {
                 this.play.pause();
             } else if (this.media) {

@@ -65,6 +65,11 @@ export const LiveWallpaper = GObject.registerClass(
         // Monotonic time (µs) at which the in-flight renderer poll gives up
         // and requests a renderer restart; 0 while no poll is in flight.
         private rendererStarveDeadlineAt = 0;
+        // Rate-limiting state for the getRenderer() rejection diagnostics
+        // (see logRendererRejection): kind of the last rejection and the
+        // monotonic time (µs) it was logged at.
+        private lastRejectKind = '';
+        private lastRejectDiagAt = 0;
         private settingsChangedIds: number[] = [];
 
         // The wallpaper clone and its source-destroy handler.
@@ -258,14 +263,20 @@ export const LiveWallpaper = GObject.registerClass(
         private getRenderer(): Clutter.Actor | null {
             // Renderer windows are hidden from the public get_window_actors, so use the
             // injected unfiltered accessor to find them.
-            const hanabiWindowActors = this.getWindowActors().filter(
+            const allWindowActors = this.getWindowActors();
+            const hanabiWindowActors = allWindowActors.filter(
                 actor => actor.meta_window?.title?.includes(APPLICATION_ID)
             );
 
             const numMonitors = global.display.get_n_monitors();
             if (hanabiWindowActors.length < numMonitors) {
-                logger.debug(
-                    `Hanabi windows (${hanabiWindowActors.length}) < monitors (${numMonitors}), rejecting`
+                const kind = hanabiWindowActors.length === 0
+                    ? 'no renderer window listed'
+                    : 'fewer renderer windows than monitors';
+                this.logRendererRejection(
+                    kind,
+                    `found ${hanabiWindowActors.length}, monitors ${numMonitors}`,
+                    allWindowActors
                 );
                 return null;
             }
@@ -273,7 +284,11 @@ export const LiveWallpaper = GObject.registerClass(
             const monitorIndices = hanabiWindowActors.map(actor => actor.meta_window!.get_monitor());
             const uniqueMonitorIndices = new Set(monitorIndices);
             if (uniqueMonitorIndices.size !== monitorIndices.length) {
-                logger.debug('Non-unique monitor indices detected, rejecting');
+                this.logRendererRejection(
+                    'duplicate monitor indices',
+                    `monitors [${monitorIndices}]`,
+                    allWindowActors
+                );
                 return null;
             }
 
@@ -283,12 +298,50 @@ export const LiveWallpaper = GObject.registerClass(
             );
 
             if (!renderer) {
-                logger.debug(
-                    `No renderer found for monitor ${monitorIndex}. Found actors for monitors: ${monitorIndices}`
+                this.logRendererRejection(
+                    'no renderer window for this monitor',
+                    `monitor ${monitorIndex}, found [${monitorIndices}]`,
+                    allWindowActors
                 );
             }
 
             return renderer ?? null;
+        }
+
+        // Rejection diagnostics: while the screen stays black, getRenderer()
+        // keeps rejecting, but the old debug-only lines are invisible with
+        // debug-mode off, so one journal capture cannot tell WHY. Log at warn
+        // level, rate-limited to one line per rejection kind per starvation
+        // period (the first occurrence of a kind always logs immediately),
+        // with a dump of what the compositor actually lists — so window-
+        // absent, title-mismatch, and monitor-mismatch are distinguishable.
+        private logRendererRejection(
+            kind: string,
+            detail: string,
+            allWindowActors: Meta.WindowActor[]
+        ): void {
+            const now = GLib.get_monotonic_time();
+            if (kind === this.lastRejectKind &&
+                now - this.lastRejectDiagAt < RENDERER_STARVATION_TIMEOUT_MS * 1000)
+                return;
+            this.lastRejectKind = kind;
+            this.lastRejectDiagAt = now;
+            logger.warn(
+                `getRenderer rejected: ${kind} (${detail}); ` +
+                `window actors: ${this.describeWindowActors(allWindowActors)}`
+            );
+        }
+
+        private describeWindowActors(actors: Meta.WindowActor[]): string {
+            if (actors.length === 0)
+                return 'none';
+            return actors.map(actor => {
+                const title = actor.meta_window?.title ?? '<no meta_window>';
+                const monitor = actor.meta_window ? actor.meta_window.get_monitor() : -1;
+                // Test stubs may lack the property; degrade to '?'.
+                const mapped = typeof actor.mapped === 'boolean' ? actor.mapped : '?';
+                return `"${title}" monitor=${monitor} mapped=${mapped}`;
+            }).join('; ');
         }
 
         /**
