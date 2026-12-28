@@ -22,6 +22,11 @@ Please click on the image to view _(redirect to YouTube)_
 - GNOME Shell **50 or later**
 - **Wayland** session
 
+> [!NOTE]
+> This fork tracks upstream's `main` branch — the TypeScript rewrite.
+> Upstream also maintains frozen `javascript` (GNOME 45–49) and `legacy`
+> (42–44) branches; this fork carries only `main`.
+
 ## Installation
 
 1. Clone the repository:

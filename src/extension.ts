@@ -61,9 +61,10 @@ export default class HanabiExtension extends Extension {
     private lastMonitorLayout = '';
     private rendererSuspended = false;
 
-    // Signal connections and the monitors-changed timeout, cleaned up in disable().
+    // Signal connections and pending timeouts, cleaned up in disable().
     private signalConnections: SignalConnection[] = [];
     private monitorsChangedTimeoutId = 0;
+    private startupTimeoutId = 0;
 
     getPlaybackState(): PlaybackState {
         return this.playbackState!;
@@ -112,40 +113,40 @@ export default class HanabiExtension extends Extension {
             this.settings,
             () => this.recoverFromRendererStarvation()
         );
+        this.shellOverride.enable();
         this.windowManager = new WindowManager();
         this.autoPause = new AutoPause(this);
 
         if (Main.layoutManager._startingUp) {
             const startupCompleteId = Main.layoutManager.connect(
                 'startup-complete',
-                () => {
-                    GLib.timeout_add(
-                        GLib.PRIORITY_DEFAULT,
-                        this.settings!.get_int('startup-delay'),
-                        () => {
-                            this.innerEnable();
-                            return false;
-                        }
-                    );
-                }
+                () => this.scheduleInnerEnable()
             );
             this.signalConnections.push([Main.layoutManager, startupCompleteId]);
         } else {
-            GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT,
-                this.settings.get_int('startup-delay'),
-                () => {
-                    this.innerEnable();
-                    return false;
-                }
-            );
+            this.scheduleInnerEnable();
         }
+    }
+
+    // A screen lock can cycle this extension through disable() and enable() several
+    // times in a row, so disable() must cancel this timeout.
+    // Otherwise innerEnable() runs once per cycle.
+    private scheduleInnerEnable(): void {
+        this.startupTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            this.settings!.get_int('startup-delay'),
+            () => {
+                this.startupTimeoutId = 0;
+                this.innerEnable();
+                return GLib.SOURCE_REMOVE;
+            }
+        );
     }
 
     private innerEnable(): void {
         logger.debug('Activating overrides and starting renderer');
         this.lastMonitorLayout = this.getMonitorLayout();
-        this.shellOverride!.enable();
+        this.shellOverride!.activate();
         this.windowManager!.enable();
         this.autoPause!.enable();
 
@@ -252,6 +253,8 @@ export default class HanabiExtension extends Extension {
 
         // Launching over a live process would orphan it: its wait_async is
         // superseded and nothing left to kill it. Replace it instead.
+        // (killCurrentProcess() would also schedule a relaunch we don't want
+        // here — we are launching one right now.)
         if (this.currentProcess?.subprocess) {
             logger.warn('Launching renderer over a live one; replacing it');
             this.currentProcess.cancellable?.cancel();
@@ -314,9 +317,15 @@ export default class HanabiExtension extends Extension {
     disable(): void {
         logger.debug('Disabling');
 
-        // Before killing anything, so neither killCurrentProcess nor a late
-        // wait_async callback can schedule a relaunch.
+        // Cleared first so killCurrentProcess() doesn't re-arm the relaunch
+        // timeout, and so a late wait_async callback can't either.
         this.isEnabled = false;
+
+        if (this.startupTimeoutId) {
+            GLib.source_remove(this.startupTimeoutId);
+            this.startupTimeoutId = 0;
+        }
+
         this.killCurrentProcess();
         this.rendererSuspended = false;
 
@@ -335,8 +344,6 @@ export default class HanabiExtension extends Extension {
             GLib.source_remove(this.monitorsChangedTimeoutId);
             this.monitorsChangedTimeoutId = 0;
         }
-
-        this.isEnabled = false;
     }
 
     private getMonitorLayout(): string {

@@ -252,16 +252,25 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
                 this.logger.debug('minimized changed');
                 this.update();
             }));
+            // Bug fix: the renderer window may have a null title when first mapped
+            // (Wayland hasn't propagated the title yet). We watch for title changes
+            // to remove it from tracking once it's identified as the renderer.
+            signals.push(
+                metaWindow.connect('notify::title', () => {
+                    this.logger.debug('title changed');
+                    if (metaWindow.title?.includes(APPLICATION_ID) || metaWindow.skip_taskbar)
+                        this.removeTrackedWindow(metaWindow);
+                    else
+                        this.update();
+                })
+            );
             this.windows.push({metaWindow, signals});
             this.logger.debug(`Window ${metaWindow.title} added`);
             if (doUpdate)
                 this.update();
         }
 
-        private onWindowRemoved(metaWindow: Meta.Window): void {
-            if (metaWindow.title?.includes(APPLICATION_ID) || metaWindow.skip_taskbar)
-                return;
-
+        private removeTrackedWindow(metaWindow: Meta.Window): void {
             this.windows = this.windows.filter(window => {
                 if (window.metaWindow === metaWindow) {
                     window.signals.forEach(signal => metaWindow.disconnect(signal));
@@ -271,6 +280,13 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
             });
             this.logger.debug(`Window ${metaWindow.title} removed`);
             this.update();
+        }
+
+        private onWindowRemoved(metaWindow: Meta.Window): void {
+            if (metaWindow.title?.includes(APPLICATION_ID) || metaWindow.skip_taskbar)
+                return;
+
+            this.removeTrackedWindow(metaWindow);
         }
 
         private onActiveWorkspaceChanged(workspaceManager: Meta.WorkspaceManager): void {
@@ -313,9 +329,17 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
             // showing_on_its_workspace() is false for minimized windows and for
             // windows hidden by the show-desktop shortcut, so neither counts as
             // covering the wallpaper.
+            // Also filter windows with null titles: a null-title window is unidentified —
+            // it may be the renderer before Wayland has propagated its title to Meta.
+            // The notify::title handler in onWindowAdded will remove it once its identity is known.
             const metaWindows = this.windows
                 .map(({metaWindow}) => metaWindow)
-                .filter(w => !w.title?.includes(APPLICATION_ID) && w.showing_on_its_workspace());
+                .filter(
+                    w =>
+                        w.title !== null &&
+                        !w.title.includes(APPLICATION_ID) &&
+                        w.showing_on_its_workspace()
+                );
 
             const monitors = Main.layoutManager.monitors;
 
@@ -500,7 +524,8 @@ const PauseOnFocusModule = GObject.registerClass(
                 focusWindow !== undefined &&
                 focusWindow.appears_focused &&
                 !focusWindow.minimized &&
-                !(focusWindow.title?.includes(APPLICATION_ID) ?? false) &&
+                focusWindow.title !== null &&
+                !focusWindow.title.includes(APPLICATION_ID) &&
                 !focusWindow.skip_taskbar;
 
             this.logger.debug(
@@ -629,6 +654,7 @@ const PauseOnMprisPlayingModule = GObject.registerClass(
         private conditions: { pauseOnMprisPlaying: boolean };
         private dbus: DBusWrapper;
         private mediaPlayers: Record<string, MediaPlayerEntry>;
+        private nameOwnerChangedId: number | null = null;
 
         constructor(settings: Gio.Settings) {
             super(settings, 'mpris');
@@ -650,19 +676,12 @@ const PauseOnMprisPlayingModule = GObject.registerClass(
             const mprisNames = this.queryMprisNames();
             mprisNames.forEach(mprisName => {
                 this.logger.debug('Media Player found:', mprisName);
-                const mpris = new MprisWrapper(mprisName);
-                const playbackStatus = mpris.getPlaybackStatus();
-                const handler = this.mprisPropertiesChangedFactory(mprisName);
-                const mprisPropertiesChangedId = mpris.proxy.connect(
-                    'g-properties-changed',
-                    handler
-                );
-                this.mediaPlayers[mprisName] = {playbackStatus, mpris, mprisPropertiesChangedId};
+                this.addMediaPlayer(mprisName);
             });
             this.logger.debug(this.stringifyMediaPlayers());
 
 
-            this.dbus.proxy.connectSignal(
+            this.nameOwnerChangedId = this.dbus.proxy.connectSignal(
                 'NameOwnerChanged',
                 (
                     _proxy: Gio.DBusProxy,
@@ -674,19 +693,10 @@ const PauseOnMprisPlayingModule = GObject.registerClass(
                     const mprisName = name;
                     if (oldOwner === '') {
                         this.logger.debug('Media Player created:', mprisName);
-                        const mpris = new MprisWrapper(mprisName);
-                        const playbackStatus = mpris.getPlaybackStatus();
-                        const handler = this.mprisPropertiesChangedFactory(mprisName);
-                        const mprisPropertiesChangedId = mpris.proxy.connect(
-                            'g-properties-changed',
-                            handler
-                        );
-                        this.mediaPlayers[mprisName] = {playbackStatus, mpris, mprisPropertiesChangedId};
+                        this.addMediaPlayer(mprisName);
                     } else if (newOwner === '') {
                         this.logger.debug('Media Player destroyed:', mprisName);
-                        const {mpris, mprisPropertiesChangedId} = this.mediaPlayers[mprisName];
-                        mpris.proxy.disconnect(mprisPropertiesChangedId);
-                        delete this.mediaPlayers[mprisName];
+                        this.removeMediaPlayer(mprisName);
                     }
                     this.logger.debug(this.stringifyMediaPlayers());
                     this.update();
@@ -694,6 +704,37 @@ const PauseOnMprisPlayingModule = GObject.registerClass(
             );
 
             this.update();
+        }
+
+        private addMediaPlayer(mprisName: string): void {
+            // Tracked as 'Stopped' until the proxy has loaded the real status.
+            const mpris: MprisWrapper = new MprisWrapper(mprisName, error => {
+                if (this.mediaPlayers[mprisName]?.mpris !== mpris)
+                    return;
+                if (error) {
+                    this.logger.debug(`Failed to connect to ${mprisName}:`, (error as Error).message);
+                    return;
+                }
+                this.mediaPlayers[mprisName].playbackStatus = mpris.getPlaybackStatus();
+                this.logger.debug(this.stringifyMediaPlayers());
+                this.update();
+            });
+            const handler = this.mprisPropertiesChangedFactory(mprisName);
+            const mprisPropertiesChangedId = mpris.proxy.connect('g-properties-changed', handler);
+            this.mediaPlayers[mprisName] = {
+                playbackStatus: 'Stopped',
+                mpris,
+                mprisPropertiesChangedId,
+            };
+        }
+
+        private removeMediaPlayer(mprisName: string): void {
+            const entry = this.mediaPlayers[mprisName];
+            if (!entry)
+                return;
+            entry.mpris.cancel();
+            entry.mpris.proxy.disconnect(entry.mprisPropertiesChangedId);
+            delete this.mediaPlayers[mprisName];
         }
 
         private queryMprisNames(): string[] {
@@ -744,10 +785,12 @@ const PauseOnMprisPlayingModule = GObject.registerClass(
         }
 
         override disable(): void {
-            Object.values(this.mediaPlayers).forEach(({mpris, mprisPropertiesChangedId}) =>
-                mpris.proxy.disconnect(mprisPropertiesChangedId)
-            );
-            this.mediaPlayers = {};
+            // Otherwise the handler outlives the extension and keeps tracking new players.
+            if (this.nameOwnerChangedId !== null) {
+                this.dbus.proxy.disconnectSignal(this.nameOwnerChangedId);
+                this.nameOwnerChangedId = null;
+            }
+            Object.keys(this.mediaPlayers).forEach(mprisName => this.removeMediaPlayer(mprisName));
         }
     }
 );
