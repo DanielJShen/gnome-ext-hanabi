@@ -107,6 +107,13 @@ type AutoPauseModule = InstanceType<typeof AutoPauseModule>;
 // Pause On Maximize Or Fullscreen
 // ---------------------------------------------------------------------------
 
+// Desktop Icons NG draws the desktop into one maximized, monitor-sized
+// overlay window per monitor ("Desktop Icons N"; older releases used
+// "DING N"). The overlay is transparent and not skip_taskbar, so it must
+// not count as covering the wallpaper — in per-monitor mode that would
+// hide it.
+const DING_OVERLAY_TITLE = /^(Desktop Icons|DING)( \d+)?$/;
+
 const PauseOnMaximizeOrFullscreenMode = Object.freeze({
     never: 0,
     anyMonitor: 1,
@@ -338,6 +345,7 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
                     w =>
                         w.title !== null &&
                         !w.title.includes(APPLICATION_ID) &&
+                        !DING_OVERLAY_TITLE.test(w.title) &&
                         w.showing_on_its_workspace()
                 );
 
@@ -379,6 +387,11 @@ const PauseOnMaximizeOrFullscreenModule = GObject.registerClass(
                     if (monitorsWithMaximized[monitor.index])
                         hiddenMonitors.add(monitor.index);
                 }
+            }
+            if (hiddenMonitors.size > 0) {
+                this.logger.debug(
+                    `hiding wallpaper on monitors: ${[...hiddenMonitors].join(', ')}`
+                );
             }
             this.shellOverride.setWallpaperVisibility(hiddenMonitors);
 
